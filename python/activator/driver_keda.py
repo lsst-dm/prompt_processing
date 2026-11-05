@@ -396,7 +396,8 @@ def handle_keda_visit(visit):
     processing_result = "Unknown"
 
     try:
-        process_visit(visit)
+        for _ in process_visit(visit):
+            pass
         processing_result = "Success"
     except IgnorableVisit as e:
         _log.info("Skipping visit: %s", e)

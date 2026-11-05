@@ -302,11 +302,11 @@ def _handle_timeout(signum: int, stack_frame):
     raise TimeoutInterrupt("Processing timed out and had to be aborted.")
 
 
+@contextlib.contextmanager
 def with_signal(signum: int,
                 handler: collections.abc.Callable | signal.Handlers,
-                ) -> collections.abc.Callable:
-    """A decorator that registers a signal handler for the duration of a
-    function call.
+                ) -> collections.abc.Iterator[None]:
+    """Register a signal handler for the duration of a with block.
 
     Parameters
     ----------
@@ -315,19 +315,14 @@ def with_signal(signum: int,
     handler : callable or `signal.Handlers`
         The handler to register.
     """
-    def decorator(func):
-        @functools.wraps(func)
-        def wrapper(*args, **kwargs):
-            old_handler = signal.signal(signum, handler)
-            try:
-                return func(*args, **kwargs)
-            finally:
-                if old_handler is not None:
-                    signal.signal(signum, old_handler)
-                else:
-                    signal.signal(signum, signal.SIG_DFL)
-        return wrapper
-    return decorator
+    old_handler = signal.signal(signum, handler)
+    try:
+        yield
+    finally:
+        if old_handler is not None:
+            signal.signal(signum, old_handler)
+        else:
+            signal.signal(signum, signal.SIG_DFL)
 
 
 def _ingest_existing_raws(expected_visit, expected_snaps, ingester, expid_set):
@@ -513,14 +508,21 @@ def _try_export(mwi: MiddlewareInterface, exposures: set[int], log: logging.Logg
         return False
 
 
-@with_signal(signal.SIGALRM, _handle_timeout)
 def process_visit(expected_visit: FannedOutVisit):
     """Prepare and run a pipeline on a nextVisit message.
+
+    This is a generator: iteration returns status markers for progress.
 
     Parameters
     ----------
     expected_visit : `shared.visit.FannedOutVisit`
         The visit to process.
+
+    Yields
+    ------
+    state : `str`
+        ``"waiting"`` looping until first image arrives.
+        ``"processing"`` next call enters main processing routine.
 
     Raises
     ------
@@ -551,18 +553,21 @@ def process_visit(expected_visit: FannedOutVisit):
         exception is always chained to another exception representing the
         original error.
     """
-    prev = signal.alarm(global_timeout)
-    if prev:
-        _log.warning("Previously scheduled alarm for %s seconds overwritten.", prev)
-    try:
-        _process_visit_or_cancel(expected_visit)
-    finally:
-        # Don't let the alarm trip while waiting for visits
-        signal.alarm(0)
+    with with_signal(signal.SIGALRM, _handle_timeout):
+        prev = signal.alarm(global_timeout)
+        if prev:
+            _log.warning("Previously scheduled alarm for %s seconds overwritten.", prev)
+        try:
+            with contextlib.closing(_process_visit_or_cancel(expected_visit)) as steps:
+                for step in steps:
+                    # WORKER_TIMEOUT applies to any particular step.
+                    signal.alarm(global_timeout)
+                    yield step
+        finally:
+            # Don't let the alarm trip while waiting for visits
+            signal.alarm(0)
 
 
-@with_signal(signal.SIGHUP, _graceful_shutdown)
-@with_signal(signal.SIGTERM, _graceful_shutdown)
 def _process_visit_or_cancel(expected_visit: FannedOutVisit):
     """Implementation of preparing and running a pipeline on a nextVisit
     message.
@@ -576,11 +581,17 @@ def _process_visit_or_cancel(expected_visit: FannedOutVisit):
     expected_visit : `shared.visit.FannedOutVisit`
         The visit to process.
 
+    Yields
+    ------
+    As for `process_visit`
+
     Raises
     ------
     As for `process_visit`
     """
-    with contextlib.ExitStack() as cleanups:
+    with (with_signal(signal.SIGHUP, _graceful_shutdown),
+          with_signal(signal.SIGTERM, _graceful_shutdown),
+          contextlib.ExitStack() as cleanups):
         consumer = _get_notification_consumer()
         consumer.subscribe([raw_bucket_topic])
         cleanups.callback(consumer.unsubscribe)
@@ -625,6 +636,7 @@ def _process_visit_or_cancel(expected_visit: FannedOutVisit):
             _log.debug("Waiting for snaps...")
             start = time.time()
             while len(expid_set) < expected_snaps and time_since(start) < timeout:
+                yield "waiting"
                 if startup_response:
                     response = startup_response
                 else:
@@ -662,6 +674,7 @@ def _process_visit_or_cancel(expected_visit: FannedOutVisit):
         if not expid_set:
             raise RuntimeError("All images rejected as unprocessable.")
 
+        yield "processing"
         with logging_context(exposures=expid_set):
             # Got at least some snaps; run the pipeline.
             # If this is only a partial set, the processed results may still be
