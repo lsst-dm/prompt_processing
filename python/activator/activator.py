@@ -522,7 +522,7 @@ def process_visit(expected_visit: FannedOutVisit):
     ------
     state : `str`
         ``"waiting"`` looping until first image arrives.
-        ``"processing"`` next call enters main processing routine.
+        ``"processing"`` images have arrived.
 
     Raises
     ------
@@ -626,30 +626,37 @@ def _process_visit_or_cancel(expected_visit: FannedOutVisit):
             mwi.prep_butler()
 
             # expected_visit.nimages == 0 means "not known in advance"; keep listening until timeout
+            # TODO: Sounds like nimages should always be 1. Confirm then
+            # simplify the below code.
             expected_snaps = expected_visit.nimages if expected_visit.nimages else 100
             # Heuristic: take the upcoming script's duration and multiply by 2 to
             # include the currently executing script, then add time to transfer
             # the last image.
+            # NOTE: `image_timeout` can be set very long as fan-out will cancel
+            # workers when necessary.
             timeout = expected_visit.duration * 2 + image_timeout
             _ingest_existing_raws(expected_visit, expected_snaps, mwi.ingest_image, expid_set)
 
-            _log.debug("Waiting for snaps...")
             start = time.time()
+            last_yield = 0.0
+            loop_wait = 4.0
             while len(expid_set) < expected_snaps and time_since(start) < timeout:
-                yield "waiting"
+                if time_since(last_yield) >= loop_wait:
+                    last_yield = time.time()
+                    _log.debug(f"Waiting for images {time_since(start):.0f}s.")
+                    yield "waiting"
                 if startup_response:
                     response = startup_response
                 else:
                     time_remaining = max(0.0, timeout - time_since(start))
                     response = consumer.consume(num_messages=1,
                                                 # Avoid blocking for long intervals
-                                                timeout=min(time_remaining + 1.0, 15.0),
+                                                timeout=min(time_remaining + 1.0, loop_wait/2),
                                                 )
                 end = time.time()
                 messages = _filter_messages(response)
                 response = []
                 if len(messages) == 0 and end - start < timeout and not startup_response:
-                    _log.debug(f"Empty consume after {end - start}s.")
                     continue
                 startup_response = []
 
