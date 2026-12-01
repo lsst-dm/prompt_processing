@@ -24,6 +24,9 @@ import tempfile
 import unittest
 import zipfile
 
+import astropy.config
+import astropy.utils.data
+from astropy.utils import iers
 import boto3
 
 from lsst.resources import ResourcePath, s3utils
@@ -60,6 +63,10 @@ class IersCacheTest(unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.enterContext(s3utils.clean_test_environment_for_s3())
+        # Emulate internet-less pods
+        self.enterContext(astropy.utils.data.conf.set_temp("allow_internet", False))
+        # Ensure empty cache
+        self.enterContext(astropy.config.temporary_cache_dir_path(namespace="astropy"))
         # Local cache should not exist before tests
         try:
             os.remove(LOCAL_CACHE)
@@ -97,3 +104,27 @@ class IersCacheTest(unittest.TestCase):
         # Should import both times to ensure the latest version is used
         self.assertEqual(mock_import.call_count, 2)
         self.assertEqual(mock_import.call_args.kwargs["update_cache"], True)
+
+    def test_import_iers_empty_cache(self):
+        # If cache is empty, use bundled cache without raising exceptions.
+        with unittest.mock.patch("astropy.utils.data.import_download_cache"), \
+                unittest.mock.patch("astropy.utils.iers.earth_orientation_table.set") as mock_set, \
+                self.assertLogs("lsst.shared.astropy", level="WARNING"):
+            import_iers_cache()
+        mock_set.assert_not_called()
+
+    def test_import_iers_offline_cache(self):
+        # Can't load the S3 bundle, so pull the internal bundle into a
+        # temporary zip file inside a throwaway cache.
+        with astropy.config.temporary_cache_dir_path(namespace="astropy"), \
+                tempfile.NamedTemporaryFile(suffix=".zip") as temp:
+            astropy.utils.data.import_file_to_cache(iers.IERS_A_URL, iers.IERS_A_FILE)
+            astropy.utils.data.export_download_cache(temp.name, [iers.IERS_A_URL], overwrite=True)
+            # ... and push the temp file where we will expect it.
+            central = ResourcePath(os.environ["CENTRAL_IERS_CACHE"])
+            central.transfer_from(ResourcePath(temp.name), transfer="copy", overwrite=True)
+
+        # ... which should get loaded normally without an internet download.
+        with unittest.mock.patch("astropy.utils.iers.earth_orientation_table.set") as mock_set:
+            import_iers_cache()
+        mock_set.assert_called_once()
