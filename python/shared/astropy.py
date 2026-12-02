@@ -27,6 +27,7 @@ import os
 import tempfile
 
 import astropy.utils.data
+from astropy.utils import iers
 
 import lsst.resources
 import lsst.utils.timer
@@ -58,3 +59,13 @@ def import_iers_cache():
     with lsst.utils.timer.time_this(_log, msg="Update IERS", level=logging.DEBUG):
         astropy.utils.data.import_download_cache(LOCAL_CACHE, update_cache=True)
         _log.info("IERS cache is up to date.")
+
+    # Directly manage the table using documented API's from:
+    # https://docs.astropy.org/en/stable/utils/iers.html
+    try:
+        table = iers.IERS_Auto.read(file=astropy.utils.data.download_file(iers.IERS_A_URL, cache=True))
+    except Exception as e:
+        _log.warning("Could not load IERS from injected cache, using astropy's builtin table: %s", e)
+    else:
+        iers.earth_orientation_table.set(table)
+        _log.info("Using IERS table from the injected IERS cache.")
