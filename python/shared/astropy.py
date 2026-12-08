@@ -27,6 +27,8 @@ import os
 import tempfile
 
 import astropy.utils.data
+from astropy.utils import iers
+import erfa
 
 import lsst.resources
 import lsst.utils.timer
@@ -58,3 +60,25 @@ def import_iers_cache():
     with lsst.utils.timer.time_this(_log, msg="Update IERS", level=logging.DEBUG):
         astropy.utils.data.import_download_cache(LOCAL_CACHE, update_cache=True)
         _log.info("IERS cache is up to date.")
+
+    # Directly manage the table using documented API's from:
+    # https://docs.astropy.org/en/stable/utils/iers.html
+    try:
+        table = iers.IERS_Auto.read(file=astropy.utils.data.download_file(iers.IERS_A_URL, cache=True))
+    except Exception as e:
+        _log.warning("Could not load IERS from injected cache, using astropy's builtin table: %s", e)
+    else:
+        iers.earth_orientation_table.set(table)
+        _log.info("Using IERS table from the injected IERS cache.")
+
+    # Seen in astropy's tests (test_leap_seconds.py)
+    # Direct import here in case the leap second load path changes in the
+    # future, like IERS has.
+    try:
+        ls = iers.LeapSeconds.from_iers_leap_seconds(
+            astropy.utils.data.download_file(iers.IERS_LEAP_SECOND_URL, cache=True))
+        erfa.leap_seconds.update(ls)
+    except Exception as e:
+        _log.warning("Could not load leap seconds from injected cache, using astropy's builtin table: %s", e)
+    else:
+        _log.info("Using leap seconds from injected IERS cache. Expires: %s.", erfa.leap_seconds.expires)
