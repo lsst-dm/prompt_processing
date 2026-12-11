@@ -21,7 +21,7 @@
 
 
 __all__ = ["NonRetriableError", "RetriableError", "GracefulShutdownInterrupt", "TimeoutInterrupt",
-           "InvalidVisitError", "IgnorableVisit",
+           "InvalidVisitError", "IgnorableVisit", "VisitReleasedError",
            "InvalidPipelineError", "NoGoodPipelinesError",
            "PipelinePreExecutionError", "PipelineExecutionError", "ProvenanceDimensionsError",
            ]
@@ -119,6 +119,14 @@ class IgnorableVisit(ValueError):
     activator.visit.SummitVisit
     activator.visit.FannedOutVisit
     """
+
+
+class VisitReleasedError(Exception):
+    """An exception raised if a worker was told to stop waiting by fan-out."""
+
+    def __init__(self, reason):
+        super().__init__(f"Released before image arrived: {reason}")
+        self.reason = reason
 
 
 class InvalidPipelineError(ValueError):

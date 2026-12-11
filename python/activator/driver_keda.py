@@ -22,7 +22,9 @@
 __all__ = []
 
 
+import contextlib
 import functools
+import json
 import logging
 import os
 import socket
@@ -38,9 +40,9 @@ from shared.astropy import import_iers_cache
 from shared.logger import setup_usdf_logger, logging_context
 from shared.run_utils import get_day_obs
 from shared.visit import FannedOutVisit
-from .activator import time_since, is_processable, process_visit
+from .activator import time_since, is_processable, process_visit, global_timeout
 from .exception import GracefulShutdownInterrupt, TimeoutInterrupt, IgnorableVisit, \
-    NonRetriableError, RetriableError
+    NonRetriableError, RetriableError, VisitReleasedError
 from .repo_tracker import LocalRepoTracker
 from .startstop import ServiceManager
 
@@ -65,6 +67,12 @@ fanout_redis_stream_name = os.environ["REDIS_STREAM_NAME"]
 fanout_redis_group_id = str(uuid.uuid4())
 # Redis stream consumer group
 fanout_redis_stream_consumer_group = os.environ["REDIS_STREAM_CONSUMER_GROUP"]
+# TTL's for worker scoreboard entries. Workers check in every few seconds.
+state_lifetime_waiting = int(os.environ.get("STATE_LIFETIME_WAITING", 60))
+# Once processing, workers can't check in, so must outlast WORKER_TIMEOUT.
+state_lifetime_working = global_timeout + state_lifetime_waiting
+# Attempt to keep this worker processing the same detector via fan-out.
+detector_affinity = os.environ.get("DETECTOR_AFFINITY", "0") == "1"
 
 _log = logging.getLogger("lsst." + __name__)
 _log.setLevel(logging.DEBUG)
@@ -176,13 +184,21 @@ class RedisStreamSession:
             self.client = None
 
     @_close_on_error
-    def read_message(self):
+    def read_message(self, last_detector=None):
         """Attempt to read one message from the stream.
+
+        Parameters
+        ----------
+        last_detector : `int`, optional
+            The detector this worker just processed. Tells fan-out and waits
+            opportunistically for detector-specific work before falling back
+            to general stream work.
 
         Returns
         -------
         message_id : `str` or `None`
-            The Redis Streams message ID. `None` if no message was read.
+            The Redis Streams message ID. `None` if no message was read, or
+            the message was sent directly to the worker.
         message : `dict` [`str`, `str`]
             The message contents. Empty if no message was read.
 
@@ -197,11 +213,25 @@ class RedisStreamSession:
             is set.
         """
         self._ensure_connection()
+        block = worker_blocking_wait  # Block for a short time to avoid fast looping
+        if last_detector is not None:
+            # The time makes each report differ from the last, so fan-out can
+            # tell that this worker is still here.
+            idle = {"state": "idle", "detector": last_detector, "time": time.time()}
+            self.client.hsetex(f"{self.stream}:workers",
+                               self.consumername, json.dumps(idle), ex=state_lifetime_waiting)
+            item = self.client.blpop(f"{self.stream}:inbox:{self.consumername}",
+                                     timeout=worker_blocking_wait / 1000)
+            if item:
+                _log.debug("Reusing detector cache; message received from direct inbox.")
+                return None, json.loads(item[1])
+            # Already waited; take only what is in the stream now.
+            block = None
         raw_message = self.client.xreadgroup(
             streams={self.stream: ">"},  # Read new messages (">" for pending messages)
             consumername=self.consumername,
             groupname=self.groupname,
-            block=worker_blocking_wait,  # Block for a short time to avoid fast looping
+            block=block,
             count=1  # Read one message at a time
         )
 
@@ -209,6 +239,59 @@ class RedisStreamSession:
             return None, {}
         else:
             return self._decode_redis_streams_message(raw_message)
+
+    @_close_on_error
+    def report_state(self, visit, state, lifetime):
+        """Write worker state to scoreboard.
+
+        Fan-out reads this to make decisions on delivering or cancelling work.
+
+        Parameters
+        ----------
+        visit : `shared.visit.FannedOutVisit`
+            The visit being processed.
+        state : `str`
+            Message describing the current worker state
+        lifetime : `int`
+            TTL of the redis scoreboard entry.
+
+        Raises
+        ------
+        redis.exceptions.RedisError
+            Raised if the scoreboard failed to update.
+        """
+        self._ensure_connection()
+        record = {"group": visit.groupId,
+                  "detector": visit.detector,
+                  "sent_time": visit.private_sndStamp,  # TAI
+                  "state": state,
+                  }
+        self.client.hsetex(f"{self.stream}:workers",
+                           self.consumername, json.dumps(record), ex=lifetime)
+
+    @_close_on_error
+    def clear_state(self):
+        """Erase worker from the scoreboard"""
+        self._ensure_connection()
+        self.client.hdel(f"{self.stream}:workers", self.consumername)
+
+    @_close_on_error
+    def release_reason(self, group):
+        """Check if fan-out released a group early
+
+        Parameters
+        ----------
+        group : `str`
+            The group ID to check.
+
+        Returns
+        -------
+        reason : `str` or `None`
+            Reason for cancellation.
+        """
+        self._ensure_connection()
+        reason = self.client.get(f"{self.stream}:released:{group}")
+        return reason.decode() if reason else None
 
     @staticmethod
     def _decode_redis_streams_message(fan_out_message):
@@ -241,6 +324,56 @@ class RedisStreamSession:
             return redis_streams_message_id, fan_out_visit_decoded
         except (LookupError, UnicodeError) as e:
             raise ValueError("Invalid redis stream message") from e
+
+
+def _process_visit_with_scoreboard(visit, session):
+    """
+    Process a visit while maintaining worker scoreboard entry in Redis.
+
+    Waits for images, lets fan-out decide to cancel a group if it has been
+    waiting too long.
+
+    Parameters
+    ----------
+    visit : `shared.visit.FannedOutVisit`
+        The visit to process.
+    session : `RedisStreamSession`
+        Redis session for managing scoreboard state.
+    """
+    released = None
+    # Seed state to "waiting". If we get more control of preparing/waiting
+    # stages this can become more fine-grained.
+    try:
+        session.report_state(visit, "waiting", state_lifetime_working)
+    except redis.exceptions.RedisError:
+        _log.warning("Could not reach Redis; continuing to process visit.",
+                     exc_info=True)
+
+    with contextlib.closing(process_visit(visit)) as run:
+        for state in run:
+            if state == "waiting":
+                # Released after looping one more time since then just in case
+                # the image arrived right when it was cancelled.
+                if released:
+                    raise VisitReleasedError(released)
+                try:
+                    session.report_state(visit, "waiting",
+                                         state_lifetime_waiting)
+                    released = session.release_reason(visit.groupId)
+                except redis.exceptions.RedisError:
+                    _log.warning("Could not reach Redis; still waiting.",
+                                 exc_info=True)
+            elif state == "processing":
+                try:
+                    session.report_state(visit, "processing",
+                                         state_lifetime_working)
+                except redis.exceptions.RedisError:
+                    # This isn't fatal. Causes the fan-out to have an
+                    # inaccurate count until this visit finishes.
+                    _log.warning("Could not update Redis scoreboard to processing.", exc_info=True)
+                # Processing can take a long time, and long-lived connections
+                # are ill-behaved.
+                session.close()
 
 
 def _calculate_time_since_fan_out_message_delivered(redis_streams_message_id):
@@ -307,6 +440,7 @@ def keda_start():
 
     fan_out_listen_start_time = time.time()
     consumer_polls_with_message = 0
+    last_detector = None
 
     with instances_started_gauge.track_inprogress():
         try:
@@ -317,13 +451,15 @@ def keda_start():
                 # This is needed for Grafana dashboards that compile statistics by day_obs
                 with logging_context(day_obs=get_day_obs(astropy.time.Time.now())):
                     try:
-                        redis_streams_message_id, fan_out_visit_decoded = redis_session.read_message()
+                        redis_streams_message_id, fan_out_visit_decoded = \
+                            redis_session.read_message(last_detector)
 
-                        if not redis_streams_message_id:
+                        if not fan_out_visit_decoded:
                             continue
 
                         # TODO: Revisit acknowledgement policy for old messages once fan-out service exists
-                        redis_session.acknowledge(redis_streams_message_id)
+                        if redis_streams_message_id:
+                            redis_session.acknowledge(redis_streams_message_id)
 
                         expected_visit = FannedOutVisit.from_dict(fan_out_visit_decoded)
                         with logging_context(
@@ -332,16 +468,22 @@ def keda_start():
                             detector=expected_visit.detector,
                         ):
                             _log.debug("Unpacked message as %r.", expected_visit)
-                            if is_processable(expected_visit, visit_expire):
-                                # Processing can take a long time, and long-lived connections are ill-behaved
-                                redis_session.close()
-                            else:
+                            if not is_processable(expected_visit, visit_expire):
                                 continue
 
-                            # Calculate time to receive message based on timestamp in Redis Stream message
-                            fan_out_to_prompt_time = _calculate_time_since_fan_out_message_delivered(
-                                redis_streams_message_id)
-                            _log.debug("Seconds since fan out message delivered %r", fan_out_to_prompt_time)
+                            try:
+                                if reason := redis_session.release_reason(expected_visit.groupId):
+                                    _log.info("Skipping already released visit: %s", reason)
+                                    continue
+                            except redis.exceptions.RedisError:
+                                _log.warning("Could not check group release state, processing acked visit",
+                                             exc_info=True)
+                            if redis_streams_message_id:
+                                # Calculate time to receive message based on timestamp in Redis Stream message
+                                fan_out_to_prompt_time = _calculate_time_since_fan_out_message_delivered(
+                                    redis_streams_message_id)
+                                _log.debug("Seconds since fan out message delivered %r",
+                                           fan_out_to_prompt_time)
 
                     # TODO Review Redis Errors and determine what should be retriable.
                     except redis.exceptions.RedisError:
@@ -367,7 +509,17 @@ def keda_start():
                                 "Seconds since last redis streams message received %r for consumer poll %r",
                                 fan_out_listen_time, consumer_polls_with_message)
 
-                        handle_keda_visit(expected_visit)
+                        try:
+                            handle_keda_visit(expected_visit, redis_session)
+                        finally:
+                            try:
+                                # Ensure scoreboard is mostly up to date.
+                                redis_session.clear_state()
+                            except redis.exceptions.RedisError:
+                                _log.warning("Could not clear worker state from Redis.", exc_info=True)
+
+                    if detector_affinity:
+                        last_detector = expected_visit.detector
 
                     # Reset timer for fan out message polling
                     _log.info("Starting next visit fan out event consumer poll")
@@ -382,22 +534,32 @@ def keda_start():
         finally:
             # Assume only one worker per pod, don't need to remove local repo.
             _log.info("Finished listening for fanned out messages")
+            if last_detector is not None:
+                try:
+                    redis_session.clear_state()
+                except redis.exceptions.RedisError:
+                    _log.warning("Could not clear worker state from Redis.", exc_info=True)
 
 
-def handle_keda_visit(visit):
+def handle_keda_visit(visit, session):
     """Process a next_visit message with error handling appropriate for Keda.
 
     Parameters
     ----------
     visit : `shared.visit.FannedOutVisit`
         The next_visit to handle.
+    session : `RedisStreamSession`
+        Worker connection to Redis.
     """
     processing_start = time.time()
     processing_result = "Unknown"
 
     try:
-        process_visit(visit)
+        _process_visit_with_scoreboard(visit, session)
         processing_result = "Success"
+    except VisitReleasedError as e:
+        _log.info("Stopped waiting for images: %s.", e.reason)
+        processing_result = e.reason.capitalize()
     except IgnorableVisit as e:
         _log.info("Skipping visit: %s", e)
         processing_result = "Ignore"

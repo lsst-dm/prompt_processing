@@ -137,7 +137,8 @@ def next_visit_handler() -> tuple[str, int]:
                 detector=expected_visit.detector,
             ):
                 if is_processable(expected_visit, visit_expire):
-                    process_visit(expected_visit)
+                    for _ in process_visit(expected_visit):
+                        pass
                     return "Pipeline executed", 200
                 else:
                     return "Stale request, ignoring", 403

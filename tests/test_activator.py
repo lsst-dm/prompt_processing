@@ -24,6 +24,7 @@ import os.path
 import signal
 import time
 import unittest
+import unittest.mock
 
 import astropy.coordinates
 import astropy.time
@@ -45,7 +46,8 @@ os.environ["PREPROCESSING_PIPELINES_CONFIG"] = "- pipelines: []"
 os.environ["MAIN_PIPELINES_CONFIG"] = "- pipelines: []"
 
 from activator.activator import _filter_exposures, _ingest_existing_raws, is_processable, \
-    time_since, with_signal  # noqa: E402, no code before imports
+    process_visit, time_since, with_signal  # noqa: E402, no code before imports
+from activator.exception import TimeoutInterrupt  # noqa: E402
 
 
 # Use of @ServiceManager.check_on_init in activator interferes with unit tests of ServiceManager itself
@@ -320,3 +322,57 @@ class WithSignalTest(unittest.TestCase):
         self.handler.assert_not_called()
         old_handler.reset_mock()
         self.handler.reset_mock()
+
+
+class ProcessVisitTest(unittest.TestCase):
+    """Test process_visit's timeout handling, mocked with sleeps.
+    """
+
+    def setUp(self):
+        super().setUp()
+
+        patcher = unittest.mock.patch("activator.activator.global_timeout", 1)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # Safety net: a leftover alarm would kill the whole test run.
+        self.addCleanup(signal.alarm, 0)
+        self.original_handler = signal.getsignal(signal.SIGALRM)
+
+    def _fake_steps(self, *seconds):
+        """Replace the real work with one sleep per value.
+        """
+        def fake(visit):
+            for s in seconds:
+                time.sleep(s)
+                yield "waiting"
+
+        patcher = unittest.mock.patch("activator.activator._process_visit_or_cancel", fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _assert_cleaned_up(self):
+        self.assertEqual(signal.alarm(0), 0, "alarm left running")
+        self.assertEqual(signal.getsignal(signal.SIGALRM), self.original_handler)
+
+    def test_steps_under_timeout(self):
+        # Keep each step under the 1s timeout.
+        self._fake_steps(0.6, 0.6, 0.6)
+
+        self.assertEqual(list(process_visit(None)), ["waiting"] * 3)
+        self._assert_cleaned_up()
+
+    def test_step_over_timeout(self):
+        self._fake_steps(0.1, 1.5)
+
+        with self.assertRaises(TimeoutInterrupt):
+            list(process_visit(None))
+        self._assert_cleaned_up()
+
+    def test_close_early(self):
+        # What the keda driver does when fan-out releases the visit.
+        self._fake_steps(0.1, 0.1, 0.1)
+
+        run = process_visit(None)
+        next(run)
+        run.close()
+        self._assert_cleaned_up()
