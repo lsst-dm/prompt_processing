@@ -86,7 +86,7 @@ class ScoreboardTest(unittest.TestCase):
 
         _process_visit_with_scoreboard(self.visit, self.session)
 
-        self.assertEqual(self._reported_states(), ["waiting", "waiting", "processing"])
+        self.assertEqual(self._reported_states(), ["waiting", "waiting", "waiting", "processing"])
         self.session.close.assert_called_once()
 
     def test_released(self):
@@ -103,7 +103,7 @@ class ScoreboardTest(unittest.TestCase):
         else:
             self.fail("VisitReleasedError not raised.")
         # Stopped at the second "waiting", without reporting it.
-        self.assertEqual(self._reported_states(), ["waiting"])
+        self.assertEqual(self._reported_states(), ["waiting", "waiting"])
 
     def test_released_but_image_arrived(self):
         self.states = ["waiting", "processing"]
@@ -111,7 +111,7 @@ class ScoreboardTest(unittest.TestCase):
 
         _process_visit_with_scoreboard(self.visit, self.session)
 
-        self.assertEqual(self._reported_states(), ["waiting", "processing"])
+        self.assertEqual(self._reported_states(), ["waiting", "waiting", "processing"])
 
     def test_redis_down(self):
         self.states = ["waiting", "waiting", "processing"]

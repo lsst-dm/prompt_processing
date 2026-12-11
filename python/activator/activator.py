@@ -511,7 +511,8 @@ def _try_export(mwi: MiddlewareInterface, exposures: set[int], log: logging.Logg
 def process_visit(expected_visit: FannedOutVisit):
     """Prepare and run a pipeline on a nextVisit message.
 
-    This is a generator: iteration returns status markers for progress.
+    This is a generator: iteration returns status markers for progress. It
+    must be run repeatedly until completion in order to process the visit.
 
     Parameters
     ----------
@@ -626,8 +627,6 @@ def _process_visit_or_cancel(expected_visit: FannedOutVisit):
             mwi.prep_butler()
 
             # expected_visit.nimages == 0 means "not known in advance"; keep listening until timeout
-            # TODO: Sounds like nimages should always be 1. Confirm then
-            # simplify the below code.
             expected_snaps = expected_visit.nimages if expected_visit.nimages else 100
             # Heuristic: take the upcoming script's duration and multiply by 2 to
             # include the currently executing script, then add time to transfer

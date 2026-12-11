@@ -223,7 +223,7 @@ class RedisStreamSession:
             item = self.client.blpop(f"{self.stream}:inbox:{self.consumername}",
                                      timeout=worker_blocking_wait / 1000)
             if item:
-                _log.debug("Message came from this worker's inbox.")
+                _log.debug("Reusing detector cache; message received from direct inbox.")
                 return None, json.loads(item[1])
             # Already waited; take only what is in the stream now.
             block = None
@@ -263,7 +263,7 @@ class RedisStreamSession:
         self._ensure_connection()
         record = {"group": visit.groupId,
                   "detector": visit.detector,
-                  "sent_time": visit.private_sndStamp,
+                  "sent_time": visit.private_sndStamp,  # TAI
                   "state": state,
                   }
         self.client.hsetex(f"{self.stream}:workers",
@@ -341,6 +341,14 @@ def _process_visit_with_scoreboard(visit, session):
         Redis session for managing scoreboard state.
     """
     released = None
+    # Seed state to "waiting". If we get more control of preparing/waiting
+    # stages this can become more fine-grained.
+    try:
+        session.report_state(visit, "waiting", state_lifetime_working)
+    except redis.exceptions.RedisError:
+        _log.warning("Could not reach Redis; continuing to process visit.",
+                     exc_info=True)
+
     with contextlib.closing(process_visit(visit)) as run:
         for state in run:
             if state == "waiting":
@@ -362,7 +370,7 @@ def _process_visit_with_scoreboard(visit, session):
                 except redis.exceptions.RedisError:
                     # This isn't fatal. Causes the fan-out to have an
                     # inaccurate count until this visit finishes.
-                    _log.warning("Could not update scoreboard to processing.", exc_info=True)
+                    _log.warning("Could not update Redis scoreboard to processing.", exc_info=True)
                 # Processing can take a long time, and long-lived connections
                 # are ill-behaved.
                 session.close()
@@ -467,7 +475,6 @@ def keda_start():
                                 if reason := redis_session.release_reason(expected_visit.groupId):
                                     _log.info("Skipping already released visit: %s", reason)
                                     continue
-                                redis_session.report_state(expected_visit, "waiting", state_lifetime_working)
                             except redis.exceptions.RedisError:
                                 _log.warning("Could not check group release state, processing acked visit",
                                              exc_info=True)
