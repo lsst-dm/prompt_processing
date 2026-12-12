@@ -25,7 +25,6 @@ __all__ = [
     "get_output_run",
     "get_day_obs",
     "get_deployment",
-    "get_lsst_distrib_version",
     "get_lsst_distrib_tag",
 ]
 
@@ -203,20 +202,6 @@ def get_deployment(apdb_config: str):
     version = f"pipelines-{packagehash.hexdigest():.7}-config-{confighash.hexdigest():.7}"
     _log.debug("Deployment identified as %s.", version)
     return version
-
-
-def get_lsst_distrib_version() -> str:
-    """Get the lsst_distrib version.
-
-    Returns
-    -------
-    version : `str`
-        The EUPS version of the ``lsst_distrib`` product, as set up in the
-        current environment, or an empty string if not set up.
-    """
-    packages = lsst.utils.packages.getEnvironmentPackages(include_all=True)
-    entry = packages.get("lsst_distrib", "")
-    return entry.split(" ")[0]
 
 
 def get_lsst_distrib_tag() -> str:
