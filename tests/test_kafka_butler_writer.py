@@ -95,7 +95,7 @@ class KafkaButlerWriterTest(unittest.TestCase):
                 output_topic=topic,
                 output_repo=output_directory,
             )
-            writer.send_day_end("LSSTCam", 20240924, ["SURVEY"], "g0123456789+0123456789")
+            writer.send_day_end("LSSTCam", 20240924, ["SURVEY"], "w_2024_24")
 
             self.assertEqual(kafka_producer_mock.produce.call_args.args[0], topic)
 
@@ -106,4 +106,4 @@ class KafkaButlerWriterTest(unittest.TestCase):
             self.assertEqual(model.instrument, "LSSTCam")
             self.assertEqual(model.day_obs, 20240924)
             self.assertEqual(model.surveys, ["SURVEY"])
-            self.assertEqual(model.version, "g0123456789+0123456789")
+            self.assertEqual(model.version, "w_2024_24")

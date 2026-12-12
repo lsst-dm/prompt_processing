@@ -111,7 +111,7 @@ def main(args=None):
                 output_repo=repo,
             )
             writer.send_day_end(
-                instrument_name, previous_day_obs, surveys, run_utils.get_lsst_distrib_version()
+                instrument_name, previous_day_obs, surveys, run_utils.get_lsst_distrib_tag()
             )
             _log.info(
                 "Sent day-end signal for %s day_obs %d.",

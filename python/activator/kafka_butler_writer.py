@@ -100,8 +100,7 @@ class KafkaButlerWriter(ButlerWriter):
         surveys : `list` [`str`]
             The surveys with concrete pipeline configured.
         version : `str`
-            The version of the ``lsst_distrib`` package, or an empty
-            string if ``lsst_distrib`` is not set up.
+            The ``lsst_distrib`` version tag, e.g. ``w_YYYY_WW`` (may be empty).
         """
         event = PromptProcessingDayEndEvent(
             type="day-end",
@@ -125,6 +124,7 @@ class PromptProcessingDayEndEvent(pydantic.BaseModel):
     instrument: str
     day_obs: int
     surveys: list[str]
+    # lsst_distrib version tag, e.g. w_YYYY_WW (may be empty).
     version: str
 
 

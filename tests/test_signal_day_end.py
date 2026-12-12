@@ -82,13 +82,13 @@ class SignalDayEndTest(unittest.TestCase):
                     return_value=astropy.time.Time("2024-09-24T15:00"),
                 ),
                 unittest.mock.patch(
-                    "shared.run_utils.get_lsst_distrib_version", return_value="g0123456789+0123456789"
+                    "shared.run_utils.get_lsst_distrib_tag", return_value="w_2026_47"
                 ),
             ):
                 result = main([])
         self.assertEqual(result, 0)
         mock_writer.return_value.send_day_end.assert_called_once_with(
-            "LSSTCam", 20240923, ["SURVEY"], "g0123456789+0123456789"
+            "LSSTCam", 20240923, ["SURVEY"], "w_2026_47"
         )
 
     def test_main_with_kafka_day_obs_override(self):
@@ -109,11 +109,11 @@ class SignalDayEndTest(unittest.TestCase):
                     "initializer.signal_day_end.KafkaButlerWriter"
                 ) as mock_writer,
                 unittest.mock.patch(
-                    "shared.run_utils.get_lsst_distrib_version", return_value="g0123456789+0123456789"
+                    "shared.run_utils.get_lsst_distrib_tag", return_value="w_2026_47"
                 ),
             ):
                 result = main(["--day-obs", "20240901"])
         self.assertEqual(result, 0)
         mock_writer.return_value.send_day_end.assert_called_once_with(
-            "LSSTCam", 20240901, ["SURVEY"], "g0123456789+0123456789"
+            "LSSTCam", 20240901, ["SURVEY"], "w_2026_47"
         )
