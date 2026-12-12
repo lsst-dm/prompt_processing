@@ -26,6 +26,7 @@ __all__ = [
     "get_day_obs",
     "get_deployment",
     "get_lsst_distrib_version",
+    "get_lsst_distrib_tag",
 ]
 
 
@@ -33,8 +34,10 @@ import glob
 import hashlib
 import logging
 import os
+import re
 
 import astropy.time
+import eups
 
 import lsst.obs.base
 import lsst.utils.packages
@@ -214,3 +217,30 @@ def get_lsst_distrib_version() -> str:
     packages = lsst.utils.packages.getEnvironmentPackages(include_all=True)
     entry = packages.get("lsst_distrib", "")
     return entry.split(" ")[0]
+
+
+def get_lsst_distrib_tag() -> str:
+    """Get the EUPS tag that ``lsst_distrib`` is set up as.
+
+    Returns
+    -------
+    tag : `str`
+        The weekly, daily, or release tag (e.g. ``w_2026_47``) of the set-up
+        ``lsst_distrib`` product, preferring weekly, then daily, then release.
+        An empty string if the product is not set up, or carries no weekly,
+        daily, or release tag.
+    """
+    product = eups.Eups().findSetupProduct("lsst_distrib")
+    if product is None:
+        return ""
+    # Priority: weekly > daily > release.
+    patterns = (
+        r"w_\d{4}_\d{2}$",        # weekly:  w_YYYY_WW
+        r"d_\d{4}_\d{2}_\d{2}$",  # daily:   d_YYYY_MM_DD
+        r"v\d+(?:_\d+)*$",        # release: vNN_N_N
+    )
+    for pattern in patterns:
+        for tag in product.tags:
+            if re.match(pattern, tag):
+                return tag
+    return ""
