@@ -226,9 +226,8 @@ def get_lsst_distrib_tag() -> str:
     -------
     tag : `str`
         The weekly, daily, or release tag (e.g. ``w_2026_47``) of the set-up
-        ``lsst_distrib`` product, preferring weekly, then daily, then release.
-        An empty string if the product is not set up, or carries no weekly,
-        daily, or release tag.
+        ``lsst_distrib`` product, preferring weekly, then daily, then release;
+        empty if no such tag is available.
     """
     product = eups.Eups().findSetupProduct("lsst_distrib")
     if product is None:
