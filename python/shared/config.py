@@ -31,6 +31,7 @@ import os
 import typing
 
 import astropy.coordinates
+import yaml
 
 import lsst.afw.cameraGeom
 
@@ -414,6 +415,22 @@ class PipelinesConfig:
 
         self._specs = self._expand_config(config)
 
+    @classmethod
+    def from_yaml(cls, yaml_string: str) -> "PipelinesConfig":
+        """Construct a config from a YAML-formatted string.
+
+        Parameters
+        ----------
+        yaml_string : `str`
+            A YAML representation of the structured config.
+
+        Returns
+        -------
+        config : `PipelinesConfig`
+            The corresponding config object.
+        """
+        return cls(yaml.safe_load(yaml_string))
+
     @staticmethod
     def _expand_config(config: collections.abc.Sequence) -> collections.abc.Sequence[_Spec]:
         """Turn a config spec into structured config information.
@@ -483,6 +500,17 @@ class PipelinesConfig:
         for node in self._specs:
             pipelines.update(os.path.expandvars(path) for path in node.pipeline_files)
         return pipelines
+
+    def get_all_surveys(self) -> collections.abc.Collection[str]:
+        """Return all surveys named in this configuration.
+
+        Returns
+        -------
+        surveys : collection [`str`]
+            The distinct survey names, not in any particular order.
+            Nodes with no survey or empty survey name are skipped.
+        """
+        return {node._survey for node in self._specs if node._survey}
 
 
 class _LinearRange:

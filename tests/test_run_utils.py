@@ -20,10 +20,18 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import unittest
+import unittest.mock
+
+import eups
 
 from lsst.obs.base import Instrument
 
-from shared.run_utils import get_output_chain, get_preload_run, get_output_run
+from shared.run_utils import (
+    get_lsst_distrib_tag,
+    get_output_chain,
+    get_preload_run,
+    get_output_run,
+)
 
 # The short name of the instrument used in the test repo.
 instname = "LSSTCam"
@@ -46,3 +54,35 @@ class RunUtilsFunctionTest(unittest.TestCase):
         self.assertEqual(preload_run, f"{instname}/runs/prompt/20230122/NoPipeline/{deploy_id}")
         out_run = get_output_run(instrument, deploy_id, filename, date)
         self.assertEqual(out_run, f"{instname}/runs/prompt/20230122/ApPipe/{deploy_id}")
+
+    def _patch_setup_product(self, tags):
+        """Patch eups to report a set-up lsst_distrib carrying ``tags``.
+
+        Passing ``None`` simulates a product that is not set up.
+        """
+        product = None if tags is None else unittest.mock.Mock(spec=eups.Product, tags=tags)
+        eups_instance = unittest.mock.Mock(spec=eups.Eups)
+        eups_instance.findSetupProduct.return_value = product
+        return unittest.mock.patch("eups.Eups", return_value=eups_instance)
+
+    def test_get_lsst_distrib_tag_weekly(self):
+        with self._patch_setup_product(["w_2026_47", "w_latest", "current"]):
+            self.assertEqual(get_lsst_distrib_tag(), "w_2026_47")
+
+    def test_get_lsst_distrib_tag_priority(self):
+        # Weekly wins over daily and release regardless of listed order.
+        with self._patch_setup_product(["v29_0_0", "d_2026_11_20", "w_2026_47"]):
+            self.assertEqual(get_lsst_distrib_tag(), "w_2026_47")
+
+    def test_get_lsst_distrib_tag_daily_over_release(self):
+        with self._patch_setup_product(["v29_0_0", "d_2026_11_20"]):
+            self.assertEqual(get_lsst_distrib_tag(), "d_2026_11_20")
+
+    def test_get_lsst_distrib_tag_build_only(self):
+        # Build tags are deliberately not returned.
+        with self._patch_setup_product(["b8411", "current"]):
+            self.assertEqual(get_lsst_distrib_tag(), "")
+
+    def test_get_lsst_distrib_tag_not_setup(self):
+        with self._patch_setup_product(None):
+            self.assertEqual(get_lsst_distrib_tag(), "")
